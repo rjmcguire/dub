@@ -10,3 +10,4 @@ public import dsat.solver;
 public import dsat.dimacs;
 public import dsat.implication;
 public import dsat.watched;
+public import dsat.vsids;

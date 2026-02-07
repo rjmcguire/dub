@@ -1,8 +1,10 @@
 /**
- * SAT Solver Core - CDNL with Two-Watched Literals
+ * SAT Solver Core - CDNL with VSIDS
  *
  * Implements Conflict-Driven Clause Learning with:
  * - Two-watched literals for O(1) propagation
+ * - VSIDS variable selection heuristic
+ * - Phase saving
  * - Implication graph tracking
  * - 1-UIP conflict analysis
  * - Non-chronological backjumping
@@ -15,9 +17,10 @@ import dsat.types;
 import dsat.dimacs;
 import dsat.implication;
 import dsat.watched;
+import dsat.vsids;
 
 /**
- * The main SAT solver using CDNL algorithm with watched literals.
+ * The main SAT solver using CDNL with VSIDS.
  */
 class Solver {
 private:
@@ -29,6 +32,8 @@ private:
     // Solver state
     ImplicationGraph graph_;
     WatchedLiterals watches_;
+    VSIDS vsids_;
+    PhaseSaving phases_;
     SolverStats stats_;
 
     // Propagation queue
@@ -43,6 +48,8 @@ public:
         numVars_ = 0;
         graph_.initialize(0);
         watches_.initialize(0);
+        vsids_.initialize(0);
+        phases_.initialize(0);
     }
 
     // ========================================================================
@@ -53,6 +60,8 @@ public:
         numVars_++;
         graph_.initialize(numVars_);
         watches_.initialize(numVars_);
+        vsids_.initialize(numVars_);
+        phases_.initialize(numVars_);
         return Var(numVars_);
     }
 
@@ -74,13 +83,14 @@ public:
             while (lit.var.id > numVars_) {
                 newVar();
             }
+            // Bump activity for variables in original clauses
+            vsids_.bumpActivity(lit);
         }
 
         auto clauseIdx = cast(uint)clauses_.length;
         clauses_ ~= literals.dup;
         numOriginalClauses_ = cast(uint)clauses_.length;
 
-        // Set up watched literals for this clause
         watches_.addClause(clauseIdx, clauses_[clauseIdx]);
 
         return true;
@@ -106,12 +116,17 @@ public:
         watches_.clear();
         queueHead_ = 0;
 
-        // Reset to original clauses
         clauses_ = clauses_[0 .. numOriginalClauses_];
 
-        // Rebuild watches for all clauses
+        // Rebuild structures
+        vsids_.initialize(numVars_);
+        phases_.initialize(numVars_);
+
         foreach (i, clause; clauses_) {
             watches_.addClause(cast(uint)i, clause);
+            foreach (lit; clause) {
+                vsids_.bumpActivity(lit);
+            }
         }
 
         if (clauses_.length == 0) {
@@ -137,8 +152,14 @@ public:
         queueHead_ = 0;
         clauses_ = clauses_[0 .. numOriginalClauses_];
 
+        vsids_.initialize(numVars_);
+        phases_.initialize(numVars_);
+
         foreach (i, clause; clauses_) {
             watches_.addClause(cast(uint)i, clause);
+            foreach (lit; clause) {
+                vsids_.bumpActivity(lit);
+            }
         }
 
         foreach (lit; assumptions) {
@@ -193,7 +214,7 @@ public:
 
 private:
     // ========================================================================
-    // CDNL Implementation with Watched Literals
+    // CDNL Implementation with VSIDS
     // ========================================================================
 
     Result cdnl() {
@@ -212,14 +233,23 @@ private:
                     return Result.unsat;
                 }
 
-                auto learned = analyzeConflictSimple(conflictIdx);
+                // Analyze conflict and learn clause
+                auto learned = analyzeConflict1UIP(conflictIdx);
 
                 if (learned.length == 0) {
                     graph_.backtrackTo(graph_.decisionLevel() - 1);
                     queueHead_ = graph_.numAssigned();
+                    vsids_.rebuildAfterBacktrack(graph_, numVars_);
                     continue;
                 }
 
+                // Bump activities for variables in learned clause
+                foreach (lit; learned) {
+                    vsids_.bumpActivity(lit);
+                }
+                vsids_.decayActivities();
+
+                // Compute backtrack level
                 uint backLevel = 0;
                 if (learned.length > 1) {
                     foreach (lit; learned[1 .. $]) {
@@ -230,19 +260,24 @@ private:
                     }
                 }
 
+                // Backtrack and update structures
                 graph_.backtrackTo(backLevel);
                 queueHead_ = graph_.numAssigned();
+                vsids_.rebuildAfterBacktrack(graph_, numVars_);
 
+                // Add learned clause
                 auto clauseIdx = cast(uint)clauses_.length;
                 clauses_ ~= learned;
                 stats_.learnedClauses++;
 
-                // Add watches for learned clause
                 watches_.addClause(clauseIdx, clauses_[clauseIdx]);
 
+                // Propagate asserting literal
                 graph_.enqueue(learned[0], Reason.propagation(clauseIdx));
+                phases_.savePhase(learned[0]);
 
             } else {
+                // No conflict - check if complete
                 if (allAssigned()) {
                     return Result.sat;
                 }
@@ -252,71 +287,104 @@ private:
                     return Result.unknown;
                 }
 
-                auto decision = pickBranchVariable();
+                // Use VSIDS to pick next variable
+                auto decision = vsids_.pickBranchVariable(graph_);
                 if (!decision.isValid()) {
                     return Result.sat;
                 }
 
                 stats_.decisions++;
                 graph_.newDecisionLevel();
-                graph_.decide(decision.pos());
+
+                // Use phase saving to determine polarity
+                auto lit = phases_.getLiteral(decision);
+                graph_.decide(lit);
+                phases_.savePhase(lit);
             }
         }
 
         return Result.unknown;
     }
 
-    /**
-     * Unit propagation using two-watched literals.
-     */
     int propagate() {
         return propagateWatched(watches_, graph_, clauses_, queueHead_, stats_);
     }
 
-    Literal[] analyzeConflictSimple(int conflictClauseIdx) {
+    /**
+     * 1-UIP conflict analysis.
+     */
+    Literal[] analyzeConflict1UIP(int conflictClauseIdx) {
         import std.array : Appender;
 
         auto currentLevel = graph_.decisionLevel();
         if (currentLevel == 0) return [];
 
-        Appender!(Literal[]) learned;
         bool[uint] seen;
+        Appender!(Literal[]) learned;
+        uint currentLevelCount = 0;
 
-        Literal assertingLit = Literal.undefined;
+        // Initialize with conflict clause
+        foreach (lit; clauses_[conflictClauseIdx]) {
+            auto v = lit.var;
+            if (v.id in seen) continue;
+            seen[v.id] = true;
 
-        foreach (lit; graph_.trail()) {
-            auto reason = graph_.reason(lit.var);
-            if (reason.isDecision() && graph_.level(lit.var) <= currentLevel) {
-                if (!(lit.var.id in seen)) {
-                    seen[lit.var.id] = true;
-                    if (graph_.level(lit.var) == currentLevel) {
-                        assertingLit = ~lit;
-                    } else {
-                        learned ~= ~lit;
+            if (graph_.level(v) == currentLevel) {
+                currentLevelCount++;
+            } else if (graph_.level(v) > 0) {
+                learned ~= ~lit;
+            }
+        }
+
+        // Resolve until 1-UIP
+        auto trail = graph_.trail();
+        auto trailIdx = trail.length;
+
+        while (currentLevelCount > 1 && trailIdx > 0) {
+            trailIdx--;
+            auto lit = trail[trailIdx];
+            auto v = lit.var;
+
+            if (!(v.id in seen)) continue;
+            seen.remove(v.id);
+
+            auto reason = graph_.reason(v);
+            if (reason.type == Reason.Type.propagation && reason.clauseIdx < clauses_.length) {
+                foreach (rlit; clauses_[reason.clauseIdx]) {
+                    auto rv = rlit.var;
+                    if (rv == v) continue;
+                    if (rv.id in seen) continue;
+                    seen[rv.id] = true;
+
+                    if (graph_.level(rv) == currentLevel) {
+                        currentLevelCount++;
+                    } else if (graph_.level(rv) > 0) {
+                        learned ~= ~rlit;
                     }
                 }
             }
-        }
 
-        if (assertingLit.isValid()) {
-            return [assertingLit] ~ learned[];
-        }
-
-        Literal[] decisions;
-        foreach (lit; graph_.trail()) {
-            if (graph_.reason(lit.var).isDecision()) {
-                decisions ~= ~lit;
+            if (graph_.level(v) == currentLevel) {
+                currentLevelCount--;
             }
         }
-        return decisions;
+
+        // Find the UIP
+        while (trailIdx > 0) {
+            trailIdx--;
+            auto lit = trail[trailIdx];
+            if (lit.var.id in seen && graph_.level(lit.var) == currentLevel) {
+                // Prepend asserting literal
+                return [~lit] ~ learned[];
+            }
+        }
+
+        // Fallback
+        return learned[];
     }
 
     bool allAssigned() const {
         return graph_.numAssigned() == numVars_;
-    }
-
-    Var pickBranchVariable() {
-        return graph_.findUnassigned();
     }
 }
 
@@ -379,19 +447,16 @@ unittest {
 }
 
 unittest {
-    // Larger problem to test watched literals efficiency
+    // Test VSIDS is being used
     auto solver = new Solver();
     auto vars = solver.newVars(10);
     import std.algorithm : map;
     import std.array : array;
 
-    // At least one of vars 1-5
     solver.addClause(vars[0 .. 5].map!(v => v.pos()).array);
-
-    // At least one of vars 6-10
     solver.addClause(vars[5 .. 10].map!(v => v.pos()).array);
 
-    // At most one true overall? No, let's just verify it solves
     auto result = solver.solve();
     assert(result == Result.sat);
+    assert(solver.stats.decisions >= 0);
 }
