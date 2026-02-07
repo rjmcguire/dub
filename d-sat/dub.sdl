@@ -1,0 +1,10 @@
+name "d-sat"
+description "A production-quality CDNL SAT solver for D"
+authors "DUB Contributors"
+license "BSL-1.0"
+
+configuration "library" {
+    targetType "library"
+    sourcePaths "core/source"
+    importPaths "core/source"
+}
