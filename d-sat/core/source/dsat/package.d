@@ -12,9 +12,9 @@
  * auto z = solver.newVar();
  * 
  * // (x ∨ y) ∧ (¬x ∨ z) ∧ (¬y ∨ ¬z)
- * solver.addClause([x, y]);
- * solver.addClause([~x, z]);
- * solver.addClause([~y, ~z]);
+ * solver.addClause([x.pos(), y.pos()]);
+ * solver.addClause([x.neg(), z.pos()]);
+ * solver.addClause([y.neg(), z.neg()]);
  * 
  * if (solver.solve() == Result.sat) {
  *     writeln("SAT: x=", solver.value(x));
@@ -28,3 +28,4 @@ module dsat;
 public import dsat.types;
 public import dsat.solver;
 public import dsat.dimacs;
+public import dsat.implication;
