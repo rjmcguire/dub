@@ -1,11 +1,11 @@
 /**
- * SAT Solver Core - CDNL with VSIDS
+ * SAT Solver Core - CDNL with VSIDS and Restarts
  *
  * Implements Conflict-Driven Clause Learning with:
  * - Two-watched literals for O(1) propagation
  * - VSIDS variable selection heuristic
  * - Phase saving
- * - Implication graph tracking
+ * - Configurable restart strategies
  * - 1-UIP conflict analysis
  * - Non-chronological backjumping
  *
@@ -18,9 +18,10 @@ import dsat.dimacs;
 import dsat.implication;
 import dsat.watched;
 import dsat.vsids;
+import dsat.restarts;
 
 /**
- * The main SAT solver using CDNL with VSIDS.
+ * The main SAT solver using CDNL with VSIDS and restarts.
  */
 class Solver {
 private:
@@ -34,6 +35,7 @@ private:
     WatchedLiterals watches_;
     VSIDS vsids_;
     PhaseSaving phases_;
+    RestartPolicy restartPolicy_;
     SolverStats stats_;
 
     // Propagation queue
@@ -50,6 +52,7 @@ public:
         watches_.initialize(0);
         vsids_.initialize(0);
         phases_.initialize(0);
+        restartPolicy_ = new LubyRestarts(100);  // Default: Luby with unit=100
     }
 
     // ========================================================================
@@ -83,7 +86,6 @@ public:
             while (lit.var.id > numVars_) {
                 newVar();
             }
-            // Bump activity for variables in original clauses
             vsids_.bumpActivity(lit);
         }
 
@@ -107,6 +109,34 @@ public:
     }
 
     // ========================================================================
+    // Configuration API
+    // ========================================================================
+
+    void setRestartPolicy(RestartPolicy policy) {
+        restartPolicy_ = policy;
+    }
+
+    void setLubyRestarts(uint unitRun = 100) {
+        restartPolicy_ = new LubyRestarts(unitRun);
+    }
+
+    void setGeometricRestarts(uint base = 100, double factor = 1.5) {
+        restartPolicy_ = new GeometricRestarts(base, factor);
+    }
+
+    void disableRestarts() {
+        restartPolicy_ = new NoRestarts();
+    }
+
+    void setConflictLimit(ulong limit) {
+        conflictLimit_ = limit;
+    }
+
+    void setPropagationLimit(ulong limit) {
+        propagationLimit_ = limit;
+    }
+
+    // ========================================================================
     // Solving API
     // ========================================================================
 
@@ -114,11 +144,11 @@ public:
         stats_.reset();
         graph_.reset();
         watches_.clear();
+        restartPolicy_.reset();
         queueHead_ = 0;
 
         clauses_ = clauses_[0 .. numOriginalClauses_];
 
-        // Rebuild structures
         vsids_.initialize(numVars_);
         phases_.initialize(numVars_);
 
@@ -149,6 +179,7 @@ public:
         stats_.reset();
         graph_.reset();
         watches_.clear();
+        restartPolicy_.reset();
         queueHead_ = 0;
         clauses_ = clauses_[0 .. numOriginalClauses_];
 
@@ -204,17 +235,9 @@ public:
         return clauses_.length - numOriginalClauses_;
     }
 
-    void setConflictLimit(ulong limit) {
-        conflictLimit_ = limit;
-    }
-
-    void setPropagationLimit(ulong limit) {
-        propagationLimit_ = limit;
-    }
-
 private:
     // ========================================================================
-    // CDNL Implementation with VSIDS
+    // CDNL Implementation with VSIDS and Restarts
     // ========================================================================
 
     Result cdnl() {
@@ -228,6 +251,7 @@ private:
 
             if (conflictIdx != -1) {
                 stats_.conflicts++;
+                restartPolicy_.onConflict(stats_);
 
                 if (graph_.decisionLevel() == 0) {
                     return Result.unsat;
@@ -277,11 +301,26 @@ private:
                 phases_.savePhase(learned[0]);
 
             } else {
-                // No conflict - check if complete
+                // No conflict
+
+                // Check for restart
+                if (restartPolicy_.shouldRestart(stats_)) {
+                    stats_.restarts++;
+                    restartPolicy_.onRestart();
+
+                    // Backtrack to level 0 (keep learned clauses)
+                    graph_.backtrackTo(0);
+                    queueHead_ = graph_.numAssigned();
+                    vsids_.rebuildAfterBacktrack(graph_, numVars_);
+                    continue;
+                }
+
+                // Check if complete
                 if (allAssigned()) {
                     return Result.sat;
                 }
 
+                // Check limits
                 if (stats_.conflicts >= conflictLimit_ ||
                     stats_.propagations >= propagationLimit_) {
                     return Result.unknown;
@@ -310,9 +349,6 @@ private:
         return propagateWatched(watches_, graph_, clauses_, queueHead_, stats_);
     }
 
-    /**
-     * 1-UIP conflict analysis.
-     */
     Literal[] analyzeConflict1UIP(int conflictClauseIdx) {
         import std.array : Appender;
 
@@ -323,7 +359,6 @@ private:
         Appender!(Literal[]) learned;
         uint currentLevelCount = 0;
 
-        // Initialize with conflict clause
         foreach (lit; clauses_[conflictClauseIdx]) {
             auto v = lit.var;
             if (v.id in seen) continue;
@@ -336,7 +371,6 @@ private:
             }
         }
 
-        // Resolve until 1-UIP
         auto trail = graph_.trail();
         auto trailIdx = trail.length;
 
@@ -369,17 +403,14 @@ private:
             }
         }
 
-        // Find the UIP
         while (trailIdx > 0) {
             trailIdx--;
             auto lit = trail[trailIdx];
             if (lit.var.id in seen && graph_.level(lit.var) == currentLevel) {
-                // Prepend asserting literal
                 return [~lit] ~ learned[];
             }
         }
 
-        // Fallback
         return learned[];
     }
 
@@ -428,9 +459,7 @@ unittest {
 
     assert(solver.numVars == 2);
     assert(solver.numClauses == 2);
-
-    auto result = solver.solve();
-    assert(result == Result.sat);
+    assert(solver.solve() == Result.sat);
 }
 
 unittest {
@@ -442,21 +471,29 @@ unittest {
     solver.addClause([p2h1.pos()]);
     solver.addClause([p1h1.neg(), p2h1.neg()]);
 
-    auto result = solver.solve();
-    assert(result == Result.unsat);
+    assert(solver.solve() == Result.unsat);
 }
 
 unittest {
-    // Test VSIDS is being used
+    // Test with different restart policies
     auto solver = new Solver();
-    auto vars = solver.newVars(10);
+    solver.setGeometricRestarts(50, 2.0);
+
+    auto vars = solver.newVars(5);
     import std.algorithm : map;
     import std.array : array;
 
-    solver.addClause(vars[0 .. 5].map!(v => v.pos()).array);
-    solver.addClause(vars[5 .. 10].map!(v => v.pos()).array);
+    solver.addClause(vars.map!(v => v.pos()).array);
+    assert(solver.solve() == Result.sat);
+}
 
-    auto result = solver.solve();
-    assert(result == Result.sat);
-    assert(solver.stats.decisions >= 0);
+unittest {
+    // Test with no restarts
+    auto solver = new Solver();
+    solver.disableRestarts();
+
+    auto x = solver.newVar();
+    solver.addClause([x.pos()]);
+    assert(solver.solve() == Result.sat);
+    assert(solver.stats.restarts == 0);
 }
