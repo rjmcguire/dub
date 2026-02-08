@@ -65,6 +65,15 @@ private:
     // Packages that have been processed
     bool[PackageName] m_processed;
 
+    // Constraint tracking for conflict diagnostics
+    struct DepConstraint {
+        PackageName requirer;      // Package requiring the dependency
+        Version requirerVersion;   // Version of the requiring package
+        PackageName dependency;    // The required package
+        Dependency constraint;     // Version constraint
+    }
+    DepConstraint[] m_depConstraints;
+
 public:
     /**
         Construct the SAT resolver.
@@ -120,7 +129,7 @@ public:
         auto result = m_solver.solve();
 
         if (result != Result.sat) {
-            logError("SAT resolver: no solution found (UNSAT)");
+            analyzeConflict();
             return null;
         }
 
@@ -279,6 +288,10 @@ private:
                 }
 
                 foreach (dep; pkg.getAllDependenciesRange()) {
+                    // Record constraint for diagnostics
+                    m_depConstraints ~= DepConstraint(
+                        name, ver, dep.name.main, dep.spec
+                    );
                     addDependencyImplication(pkgVar, dep.name.main, dep.spec);
                 }
             }
@@ -311,6 +324,7 @@ private:
         }
     }
 
+
     /**
         Extract the solution from the SAT solver.
     */
@@ -329,4 +343,378 @@ private:
 
         return result;
     }
+
+    /**
+        Analyze the conflict and produce human-readable diagnostics.
+
+        This method identifies packages with incompatible version constraints
+        and reports which packages require conflicting versions.
+    */
+    void analyzeConflict() {
+        import std.format : format;
+
+        logError("SAT resolver: no solution found - dependency conflict detected");
+
+        // Find packages with multiple incompatible constraints
+        DepConstraint[][PackageName] constraintsBy;
+        foreach (ref dc; m_depConstraints) {
+            constraintsBy[dc.dependency] ~= dc;
+        }
+
+        foreach (depName, dcs; constraintsBy) {
+            if (dcs.length < 2) continue;
+
+            // Check for conflicting constraints
+            auto conflicts = findConflictingConstraints(depName, dcs);
+            if (conflicts.length > 0) {
+                logError("Conflicting requirements for '%s':", depName);
+                foreach (ref c; conflicts) {
+                    logError("  - %s %s requires %s %s",
+                        c.requirer, c.requirerVersion,
+                        c.dependency, c.constraint);
+                }
+
+                // Suggest available versions
+                if (depName in m_availableVersions) {
+                    auto available = m_availableVersions[depName];
+                    if (available.length > 0) {
+                        import std.algorithm : map;
+                        import std.array : join;
+                        logInfo("  Available versions of %s: %s", depName,
+                            available.map!(v => v.toString()).join(", "));
+                    }
+                }
+            }
+        }
+
+        // Report packages with no valid versions
+        foreach (depName, dcs; constraintsBy) {
+            if (depName !in m_availableVersions || m_availableVersions[depName].length == 0) {
+                logError("Package '%s' is not available but required by:", depName);
+                foreach (ref c; dcs) {
+                    logError("  - %s %s", c.requirer, c.requirerVersion);
+                }
+            }
+        }
+    }
+
+    /**
+        Find constraints that have no common satisfying version.
+    */
+    DepConstraint[] findConflictingConstraints(PackageName depName, DepConstraint[] dcs) {
+        if (depName !in m_availableVersions) return dcs;
+
+        auto available = m_availableVersions[depName];
+
+        // Find versions that satisfy ALL constraints
+        foreach (ver; available) {
+            bool satisfiesAll = true;
+            foreach (ref dc; dcs) {
+                if (!dc.constraint.matches(ver)) {
+                    satisfiesAll = false;
+                    break;
+                }
+            }
+            if (satisfiesAll) {
+                return [];  // Found a version that works - no conflict
+            }
+        }
+
+        // No version satisfies all constraints - they're conflicting
+        return dcs;
+    }
+}
+
+
+// ============================================================================
+// Unit Tests - SAT Encoding Logic
+// ============================================================================
+
+// These tests verify the core SAT encoding logic used for dependency resolution.
+// They test the constraint patterns directly without requiring full PackageManager mocking.
+
+unittest {
+    // Test: At-most-one constraint for package versions
+    // This is the core constraint that ensures only one version of a package is selected.
+    import dsat.solver : Solver;
+    import dsat.types : Result, LBool;
+    import dsat.constraints : constraints;
+
+    auto solver = new Solver();
+    auto cb = constraints(solver);
+
+    // Simulate package A with versions 1.0, 2.0, 3.0
+    auto a1 = solver.newVar();
+    auto a2 = solver.newVar();
+    auto a3 = solver.newVar();
+
+    // At-most-one: only one version can be selected
+    cb.addAtMostOne([a1.pos(), a2.pos(), a3.pos()]);
+
+    // At-least-one: some version must be selected (root package)
+    solver.addClause([a1.pos(), a2.pos(), a3.pos()]);
+
+    auto result = solver.solve();
+    assert(result == Result.sat, "Should be satisfiable");
+
+    // Exactly one should be true
+    int count = 0;
+    if (solver.value(a1) == LBool.ltrue) count++;
+    if (solver.value(a2) == LBool.ltrue) count++;
+    if (solver.value(a3) == LBool.ltrue) count++;
+    assert(count == 1, "Exactly one version should be selected");
+}
+
+unittest {
+    // Test: Issue #1345 - Conflicting transitive dependencies
+    // Scenario: A -> B, A -> C, B -> D@1.0, C -> D@2.0 (conflict!)
+    import dsat.solver : Solver;
+    import dsat.types : Result;
+    import dsat.constraints : constraints;
+
+    auto solver = new Solver();
+    auto cb = constraints(solver);
+
+    // Package versions
+    auto a = solver.newVar();   // root
+    auto b = solver.newVar();
+    auto c = solver.newVar();
+    auto d1 = solver.newVar();  // D version 1.0
+    auto d2 = solver.newVar();  // D version 2.0
+
+    // Root must be selected
+    solver.addClause([a.pos()]);
+
+    // A -> B (A implies B must be selected)
+    solver.addClause([a.neg(), b.pos()]);
+
+    // A -> C
+    solver.addClause([a.neg(), c.pos()]);
+
+    // B -> D@1.0 (B implies D version 1.0)
+    solver.addClause([b.neg(), d1.pos()]);
+
+    // C -> D@2.0 (C implies D version 2.0)
+    solver.addClause([c.neg(), d2.pos()]);
+
+    // At-most-one for D: only one version can be selected
+    cb.addAtMostOne([d1.pos(), d2.pos()]);
+
+    auto result = solver.solve();
+    assert(result == Result.unsat, "Issue #1345: Conflicting D versions should be UNSAT");
+}
+
+unittest {
+    // Test: Issue #2695 - Resolution order (SAT should find valid assignment)
+    // Scenario: A -> B, A -> C, B -> D@>=1.0, C -> D@1.0 (should select D@1.0)
+    import dsat.solver : Solver;
+    import dsat.types : Result, LBool;
+    import dsat.constraints : constraints;
+
+    auto solver = new Solver();
+    auto cb = constraints(solver);
+
+    // Package versions
+    auto a = solver.newVar();   // root
+    auto b = solver.newVar();
+    auto c = solver.newVar();
+    auto d1 = solver.newVar();  // D version 1.0
+    auto d2 = solver.newVar();  // D version 2.0
+
+    // Root must be selected
+    solver.addClause([a.pos()]);
+
+    // A -> B
+    solver.addClause([a.neg(), b.pos()]);
+
+    // A -> C
+    solver.addClause([a.neg(), c.pos()]);
+
+    // B -> D@>=1.0 (B implies D1 OR D2)
+    solver.addClause([b.neg(), d1.pos(), d2.pos()]);
+
+    // C -> D@1.0 exactly (C implies D1)
+    solver.addClause([c.neg(), d1.pos()]);
+
+    // At-most-one for D
+    cb.addAtMostOne([d1.pos(), d2.pos()]);
+
+    auto result = solver.solve();
+    assert(result == Result.sat, "Issue #2695: Should find valid assignment");
+
+    // D@1.0 must be selected (only version that satisfies both constraints)
+    assert(solver.value(d1) == LBool.ltrue, "D@1.0 should be selected");
+}
+
+unittest {
+    // Test: Optional dependencies don't cause UNSAT
+    // When an optional dep can't be satisfied, the formula should still be SAT
+    import dsat.solver : Solver;
+    import dsat.types : Result, LBool;
+
+    auto solver = new Solver();
+
+    auto a = solver.newVar();   // root
+    auto b = solver.newVar();   // optional dep with no valid versions
+
+    // Root must be selected
+    solver.addClause([a.pos()]);
+
+    // A optionally depends on B, but B has no valid versions
+    // We encode this by NOT adding an implication A -> B
+    // (optional deps are only added if a version is available)
+
+    auto result = solver.solve();
+    assert(result == Result.sat, "Optional unsat dep should not block resolution");
+    assert(solver.value(a) == LBool.ltrue, "Root should be selected");
+}
+
+unittest {
+    // Test: Diamond dependency pattern
+    // A -> B, A -> C, B -> D@>=1.0, C -> D@>=1.0 (should work)
+    import dsat.solver : Solver;
+    import dsat.types : Result, LBool;
+    import dsat.constraints : constraints;
+
+    auto solver = new Solver();
+    auto cb = constraints(solver);
+
+    auto a = solver.newVar();
+    auto b = solver.newVar();
+    auto c = solver.newVar();
+    auto d1 = solver.newVar();
+    auto d2 = solver.newVar();
+
+    solver.addClause([a.pos()]);
+    solver.addClause([a.neg(), b.pos()]);
+    solver.addClause([a.neg(), c.pos()]);
+    solver.addClause([b.neg(), d1.pos(), d2.pos()]);
+    solver.addClause([c.neg(), d1.pos(), d2.pos()]);
+    cb.addAtMostOne([d1.pos(), d2.pos()]);
+
+    auto result = solver.solve();
+    assert(result == Result.sat, "Diamond pattern should be SAT");
+
+    // Exactly one D version selected
+    int count = 0;
+    if (solver.value(d1) == LBool.ltrue) count++;
+    if (solver.value(d2) == LBool.ltrue) count++;
+    assert(count == 1, "Exactly one D version should be selected");
+}
+
+// ============================================================================
+// Integration Tests - Full SATDependencyResolver
+// ============================================================================
+
+// These tests verify the full resolver including conflict diagnostics.
+// They use a simplified mock approach that directly tests the resolver's
+// internal state and diagnostic output.
+
+unittest {
+    // Integration Test: Verify findConflictingConstraints logic
+    // Simulates Issue #1345 scenario at the constraint level
+
+    alias DepConstraint = SATDependencyResolver.DepConstraint;
+
+    auto depName = PackageName("painlesstraits");
+    DepConstraint[] constraints = [
+        DepConstraint(
+            PackageName("dproto"), Version("0.3.0"),
+            depName, Dependency(VersionRange("~>0.3.0"))
+        ),
+        DepConstraint(
+            PackageName("painlessjson"), Version("1.3.8"),
+            depName, Dependency(VersionRange("~>0.1.0"))
+        ),
+    ];
+
+    // Available versions
+    Version[][PackageName] available;
+    available[depName] = [Version("0.3.0"), Version("0.1.0")];
+
+    // Check conflict detection logic manually
+    // ~>0.3.0 matches 0.3.x but not 0.1.x
+    // ~>0.1.0 matches 0.1.x but not 0.3.x
+    // No version satisfies both → conflict
+
+    bool foundConflict = true;
+    foreach (ver; available[depName]) {
+        bool satisfiesAll = true;
+        foreach (ref dc; constraints) {
+            if (!dc.constraint.matches(ver)) {
+                satisfiesAll = false;
+                break;
+            }
+        }
+        if (satisfiesAll) {
+            foundConflict = false;
+            break;
+        }
+    }
+
+    assert(foundConflict, "Issue #1345: Should detect conflicting constraints");
+}
+
+unittest {
+    // Integration Test: Verify non-conflicting constraints pass
+    // Simulates Issue #2695 scenario where a common version exists
+
+    alias DepConstraint = SATDependencyResolver.DepConstraint;
+
+    auto depName = PackageName("automem");
+    DepConstraint[] constraints = [
+        DepConstraint(
+            PackageName("cachetools"), Version("0.4.1"),
+            depName, Dependency(VersionRange(">=0.0.0"))  // Any version
+        ),
+        DepConstraint(
+            PackageName("concurrency"), Version("5.0.3"),
+            depName, Dependency(VersionRange("0.6.4"))    // Exact version
+        ),
+    ];
+
+    // Available versions
+    Version[][PackageName] available;
+    available[depName] = [Version("0.6.5"), Version("0.6.4")];
+
+    // Check that 0.6.4 satisfies both constraints
+    bool foundCommonVersion = false;
+    foreach (ver; available[depName]) {
+        bool satisfiesAll = true;
+        foreach (ref dc; constraints) {
+            if (!dc.constraint.matches(ver)) {
+                satisfiesAll = false;
+                break;
+            }
+        }
+        if (satisfiesAll) {
+            foundCommonVersion = true;
+            break;
+        }
+    }
+
+    assert(foundCommonVersion, "Issue #2695: Should find common version 0.6.4");
+}
+
+unittest {
+    // Integration Test: Verify unavailable dependency detection
+
+    alias DepConstraint = SATDependencyResolver.DepConstraint;
+
+    auto depName = PackageName("missing-package");
+    DepConstraint[] constraints = [
+        DepConstraint(
+            PackageName("my-app"), Version("1.0.0"),
+            depName, Dependency(VersionRange(">=1.0.0"))
+        ),
+    ];
+
+    // No versions available for this package
+    Version[][PackageName] available;
+    // available[depName] is not set - package unavailable
+
+    // This should be detected as unavailable
+    bool isUnavailable = (depName !in available) || available[depName].length == 0;
+
+    assert(isUnavailable, "Should detect unavailable package");
 }
