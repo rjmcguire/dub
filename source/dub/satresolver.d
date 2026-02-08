@@ -444,12 +444,12 @@ private:
     /**
         Build exception with detailed conflict information.
 
-        This creates a SATResolveException with a message format similar to
-        DependencyResolver.ResolveException for API compatibility.
+        Creates a SATResolveException with clear, informative messages showing
+        which packages have conflicting version requirements.
     */
     SATResolveException buildResolveException() {
-        // Also log for diagnostic purposes
-        analyzeConflict();
+        import std.algorithm : map;
+        import std.array : join;
 
         // Find packages with multiple incompatible constraints
         DepConstraint[][PackageName] constraintsBy;
@@ -458,17 +458,26 @@ private:
         }
 
         PackageName failedPkg;
-        string msg = "Unresolvable dependencies";
+        string msg = "SAT resolver: no solution found - dependency conflict detected";
 
         foreach (depName, dcs; constraintsBy) {
             auto conflicts = findConflictingConstraints(depName, dcs);
             if (conflicts.length > 0) {
                 failedPkg = depName;
-                msg = format("Unresolvable dependencies to package %s:", depName);
+                msg = format("Dependency conflict detected\nConflicting requirements for '%s':", depName);
                 foreach (ref c; conflicts) {
-                    msg ~= format("\n  %s %s depends on %s %s",
+                    msg ~= format("\n  - %s %s requires %s %s",
                         c.requirer, c.requirerVersion,
                         c.dependency, c.constraint);
+                }
+
+                // Add available versions
+                if (depName in m_availableVersions) {
+                    auto available = m_availableVersions[depName];
+                    if (available.length > 0) {
+                        msg ~= format("\n  Available versions of %s: %s", depName,
+                            available.map!(v => v.toString()).join(", "));
+                    }
                 }
                 break;  // Report first conflict
             }
@@ -479,12 +488,17 @@ private:
             foreach (depName, dcs; constraintsBy) {
                 if (depName !in m_availableVersions || m_availableVersions[depName].length == 0) {
                     failedPkg = depName;
-                    msg = format("Failed to find any versions for package %s, referenced by %s %s",
-                        depName, dcs[0].requirer, dcs[0].requirerVersion);
+                    msg = format("Package '%s' is not available but required by:", depName);
+                    foreach (ref c; dcs) {
+                        msg ~= format("\n  - %s %s", c.requirer, c.requirerVersion);
+                    }
                     break;
                 }
             }
         }
+
+        // Also log for diagnostic purposes
+        logError("%s", msg);
 
         return new SATResolveException(msg, failedPkg);
     }
