@@ -13,3 +13,4 @@ public import dsat.watched;
 public import dsat.vsids;
 public import dsat.restarts;
 public import dsat.constraints;
+public import dsat.clausedb;
