@@ -29,6 +29,24 @@ import dsat.constraints : ConstraintBuilder, constraints;
 import std.algorithm;
 import std.array;
 import std.conv : to;
+import std.format : format;
+
+/**
+    Exception thrown when SAT-based dependency resolution fails.
+
+    This exception provides detailed information about why resolution failed,
+    including which packages have conflicting version requirements.
+*/
+class SATResolveException : Exception {
+    PackageName failedPackage;  // Primary package that couldn't be resolved
+    string[] conflictDetails;   // Human-readable conflict descriptions
+
+    this(string msg, PackageName failed = PackageName.init,
+         string file = __FILE__, size_t line = __LINE__) {
+        super(msg, file, line);
+        this.failedPackage = failed;
+    }
+}
 
 /**
     SAT-based dependency resolver for DUB packages.
@@ -129,8 +147,7 @@ public:
         auto result = m_solver.solve();
 
         if (result != Result.sat) {
-            analyzeConflict();
-            return null;
+            throw buildResolveException();
         }
 
         // Phase 4: Extract solution
@@ -422,6 +439,54 @@ private:
 
         // No version satisfies all constraints - they're conflicting
         return dcs;
+    }
+
+    /**
+        Build exception with detailed conflict information.
+
+        This creates a SATResolveException with a message format similar to
+        DependencyResolver.ResolveException for API compatibility.
+    */
+    SATResolveException buildResolveException() {
+        // Also log for diagnostic purposes
+        analyzeConflict();
+
+        // Find packages with multiple incompatible constraints
+        DepConstraint[][PackageName] constraintsBy;
+        foreach (ref dc; m_depConstraints) {
+            constraintsBy[dc.dependency] ~= dc;
+        }
+
+        PackageName failedPkg;
+        string msg = "Unresolvable dependencies";
+
+        foreach (depName, dcs; constraintsBy) {
+            auto conflicts = findConflictingConstraints(depName, dcs);
+            if (conflicts.length > 0) {
+                failedPkg = depName;
+                msg = format("Unresolvable dependencies to package %s:", depName);
+                foreach (ref c; conflicts) {
+                    msg ~= format("\n  %s %s depends on %s %s",
+                        c.requirer, c.requirerVersion,
+                        c.dependency, c.constraint);
+                }
+                break;  // Report first conflict
+            }
+        }
+
+        // Check for unavailable packages
+        if (failedPkg == PackageName.init) {
+            foreach (depName, dcs; constraintsBy) {
+                if (depName !in m_availableVersions || m_availableVersions[depName].length == 0) {
+                    failedPkg = depName;
+                    msg = format("Failed to find any versions for package %s, referenced by %s %s",
+                        depName, dcs[0].requirer, dcs[0].requirerVersion);
+                    break;
+                }
+            }
+        }
+
+        return new SATResolveException(msg, failedPkg);
     }
 }
 
