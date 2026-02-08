@@ -690,9 +690,29 @@ class Dub {
 			}
 		}
 
-		auto resolver = new DependencyVersionResolver(
-			this, options, m_project.rootPackage, m_project.selections);
-		Dependency[PackageName] versions = resolver.resolve(packages_to_upgrade);
+		Dependency[PackageName] versions;
+
+		if (options & UpgradeOptions.useSATResolver) {
+			// Use SAT-based resolver
+			import dub.satresolver : SATDependencyResolver;
+			auto satResolver = new SATDependencyResolver(
+				m_packageManager,
+				m_packageSuppliers,
+				m_project.rootPackage,
+				m_project.selections,
+				(options & UpgradeOptions.upgrade) != 0,
+				(options & UpgradeOptions.preRelease) != 0
+			);
+			versions = satResolver.resolve();
+			if (versions is null) {
+				throw new Exception("SAT resolver: dependency resolution failed (UNSAT)");
+			}
+		} else {
+			// Use default backtracking resolver
+			auto resolver = new DependencyVersionResolver(
+				this, options, m_project.rootPackage, m_project.selections);
+			versions = resolver.resolve(packages_to_upgrade);
+		}
 
 		if (options & UpgradeOptions.dryRun) {
 			bool any = false;
@@ -1778,6 +1798,7 @@ enum UpgradeOptions
 	/*deprecated*/ printUpgradesOnly = dryRun, /// deprecated, use dryRun instead
 	/*deprecated*/ useCachedResult = 1<<6, /// deprecated, has no effect
 	noSaveSelections = 1<<7, /// Don't store updated selections on disk
+	useSATResolver = 1<<8, /// Use SAT-based dependency resolver instead of default
 }
 
 /// Determines which of the default package suppliers are queried for packages.

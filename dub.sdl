@@ -5,6 +5,8 @@ authors "Sönke Ludwig" "Martin Nowak" "Matthias Dondorff" "Sebastian Wilzbach" 
 copyright "Copyright © 2012-2016 rejectedsoftware e.K., Copyright © 2012-2014 Matthias Dondorff"
 license "MIT"
 
+dependency "d-sat" path="./d-sat"
+
 targetPath "bin"
 
 // Deprecated module(s)

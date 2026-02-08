@@ -2050,6 +2050,7 @@ class UpgradeCommand : Command {
 		bool m_missingOnly = false;
 		bool m_verify = false;
 		bool m_dryRun = false;
+		bool m_useSAT = false;
 	}
 
 	this() @safe pure nothrow
@@ -2086,6 +2087,9 @@ class UpgradeCommand : Command {
 		args.getopt("force-remove", &m_forceRemove, [
 			"Deprecated option that does nothing."
 		]);
+		args.getopt("sat", &m_useSAT, [
+			"Use SAT-based dependency resolver instead of the default backtracking resolver."
+		]);
 	}
 
 	override int execute(Dub dub, string[] free_args, string[] app_args)
@@ -2099,6 +2103,7 @@ class UpgradeCommand : Command {
 		if (m_missingOnly) options &= ~UpgradeOptions.upgrade;
 		if (m_prerelease) options |= UpgradeOptions.preRelease;
 		if (m_dryRun) options |= UpgradeOptions.dryRun;
+		if (m_useSAT) options |= UpgradeOptions.useSATResolver;
 		dub.upgrade(options, free_args);
 
 		auto spacks = dub.project.rootPackage

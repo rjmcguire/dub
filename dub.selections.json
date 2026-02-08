@@ -1,6 +1,7 @@
 {
 	"fileVersion": 1,
 	"versions": {
+		"d-sat": {"path":"d-sat"},
 		"diet-ng": "1.8.4",
 		"during": "0.3.0",
 		"eventcore": "0.9.38",
