@@ -14,3 +14,4 @@ public import dsat.vsids;
 public import dsat.restarts;
 public import dsat.constraints;
 public import dsat.clausedb;
+public import dsat.dubresolver;
